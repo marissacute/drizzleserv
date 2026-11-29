@@ -1,0 +1,12 @@
+# Copy to /etc/drizzleserv/config.yaml. Unknown keys stop startup.
+server:
+  bind: "0.0.0.0"  # address to listen on
+  port: 80
+  domains: []  # accepted Host names; [] accepts any
+content:
+  root: /var/www/md
+  index: [index.md, index.html, index.htm]
+  case_insensitive: false  # match file names ignoring ASCII case
+markdown:
+  template: null  # path to a custom HTML template; null = built-in
+  max_file_mb: 8

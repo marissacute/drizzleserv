@@ -1,0 +1,11 @@
+# drizzleserv: project rules
+- A small, fast Markdown and static file server in Rust. Single binary, Linux.
+- Priorities: correctness and path safety, then simplicity, then speed.
+- Implement only the current ticket. Do not start later tickets.
+- Add a crate only when the ticket needs it. Check its current docs on docs.rs; do not rely on memory for APIs.
+- No unwrap() or expect() on request paths. Errors become HTTP responses and log lines.
+- Never block the async runtime: Markdown rendering runs in spawn_blocking.
+- Keep main.rs small. Keep the router testable without opening a port.
+- Requires Rust 1.89 or newer. Commit Cargo.lock.
+- The reference document is tests/fixtures/POKEDEX.md (added in T07). Target about 1 MB per Markdown file. No streaming.
+- Done means: cargo fmt --check, cargo clippy --all-targets -- -D warnings and cargo test all pass.

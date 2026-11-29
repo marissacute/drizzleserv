@@ -1,0 +1,36 @@
+[Unit]
+Description=drizzleserv Markdown web server
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=drizzleserv
+Group=drizzleserv
+ExecStart=/usr/local/bin/drizzleserv --config /etc/drizzleserv/config.yaml
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=10
+Environment=RUST_LOG=info
+LimitNOFILE=65536
+
+# Allow ports 80 and 443 without root
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+# Sandbox
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+
+[Install]
+WantedBy=multi-user.target
