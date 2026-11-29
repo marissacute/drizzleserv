@@ -71,9 +71,14 @@ markdown:
   template: null           # path to a custom HTML template; null = built-in
   max_file_mb: 8
   max_concurrent_renders: 2  # render at most this many Markdown pages at once
+cache:
+  enabled: true            # keep rendered pages in memory
+  max_mb: 64               # counts the plain and gzip copies
 ```
 
 TLS is off when `tls` is absent. When enabled, port 80 redirects to HTTPS for the configured `domains`. With `cert` and `key`, those PEM files are used. Without them, the server obtains and renews Let's Encrypt certificates with TLS-ALPN-01, keeping state in `/var/lib/drizzleserv` (the unit's `StateDirectory`). `staging: true` uses the Let's Encrypt staging service; staging certificates are not trusted by browsers, so use it only for test runs. Certificates, keys and the ACME cache must stay outside `content.root`, and the `drizzleserv` user must be able to read manual certificate and key files. After a manual certificate renewal, restart the service.
+
+The cache keeps each rendered Markdown page as plain HTML and as gzip, within `cache.max_mb`. Repeat requests revalidate with an ETag and get a 304; edits to the file or the template invalidate the entry. Static text files are gzipped on the fly when the client accepts it, and Range requests are left uncompressed.
 
 Unknown keys stop startup. Validate before restarting:
 
@@ -141,6 +146,8 @@ Render benchmark (POKEDEX.md and a three-times repeated 1.4 MB copy):
 ```bash
 cargo test --release -- --ignored --nocapture benchmark_pokedex_render
 ```
+
+Full server benchmark results with `oha` are in [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Firewall
 

@@ -20,3 +20,6 @@ markdown:
   template: null  # path to a custom HTML template; null = built-in
   max_file_mb: 8
   max_concurrent_renders: 2
+cache:
+  enabled: true
+  max_mb: 64  # counts the plain and gzip copies of rendered Markdown

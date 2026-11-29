@@ -39,6 +39,8 @@ pub struct Config {
     pub content: Content,
     #[serde(default)]
     pub markdown: Markdown,
+    #[serde(default)]
+    pub cache: Cache,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -104,6 +106,22 @@ impl Default for Markdown {
     }
 }
 
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Cache {
+    pub enabled: bool,
+    pub max_mb: u64,
+}
+
+impl Default for Cache {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_mb: 64,
+        }
+    }
+}
+
 impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text = std::fs::read_to_string(path)
@@ -130,6 +148,12 @@ impl Config {
             self.markdown.max_concurrent_renders > 0,
             "markdown.max_concurrent_renders must be at least 1"
         );
+        if self.cache.enabled {
+            anyhow::ensure!(
+                self.cache.max_mb > 0,
+                "cache.max_mb must be at least 1 when cache.enabled is true"
+            );
+        }
 
         if let Some(tls) = &self.server.tls {
             anyhow::ensure!(
@@ -180,6 +204,31 @@ content:
         assert!(config.markdown.template.is_none());
         assert_eq!(config.markdown.max_file_mb, 8);
         assert_eq!(config.markdown.max_concurrent_renders, 2);
+        assert!(config.cache.enabled);
+        assert_eq!(config.cache.max_mb, 64);
+    }
+
+    #[test]
+    fn parses_cache_settings() {
+        let yaml = format!("{VALID}cache:\n  enabled: false\n  max_mb: 16\n");
+        let config = Config::parse(&yaml).unwrap();
+        config.check().unwrap();
+        assert!(!config.cache.enabled);
+        assert_eq!(config.cache.max_mb, 16);
+
+        let disabled_without_space = format!("{VALID}cache:\n  enabled: false\n  max_mb: 0\n");
+        Config::parse(&disabled_without_space)
+            .unwrap()
+            .check()
+            .unwrap();
+
+        let enabled_without_space = format!("{VALID}cache:\n  max_mb: 0\n");
+        assert!(
+            Config::parse(&enabled_without_space)
+                .unwrap()
+                .check()
+                .is_err()
+        );
     }
 
     #[test]

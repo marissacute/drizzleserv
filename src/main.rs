@@ -1,3 +1,4 @@
+mod cache;
 mod config;
 mod markdown;
 mod resolve;
@@ -48,9 +49,8 @@ async fn main() -> anyhow::Result<()> {
         config.content.index,
         config.server.domains,
         config.content.case_insensitive,
-        config.markdown.max_file_mb,
-        config.markdown.max_concurrent_renders,
-        config.markdown.template,
+        config.markdown,
+        config.cache,
     )?;
     let addr = SocketAddr::new(config.server.bind, config.server.port);
     let listener = TcpListener::bind(addr)

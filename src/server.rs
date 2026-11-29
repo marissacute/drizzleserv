@@ -336,9 +336,8 @@ mod tests {
             vec!["index.html".to_string()],
             vec!["localhost".to_string()],
             false,
-            8,
-            2,
-            None,
+            crate::config::Markdown::default(),
+            crate::config::Cache::default(),
         )
         .unwrap();
 

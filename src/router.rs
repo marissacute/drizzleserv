@@ -1,3 +1,4 @@
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::net::{Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -6,6 +7,7 @@ use std::time::Instant;
 use anyhow::Context as _;
 use axum::{
     Router,
+    body::Body,
     extract::{ConnectInfo, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     middleware::{self, Next},
@@ -14,11 +16,14 @@ use axum::{
 use tokio::sync::Semaphore;
 use tower::ServiceExt as _;
 use tower_http::catch_panic::CatchPanicLayer;
+use tower_http::compression::CompressionLayer;
 use tower_http::services::ServeFile;
 
+use crate::cache::{self, Key, Page};
+use crate::config;
 use crate::markdown;
 use crate::resolve::{Target, resolve};
-use crate::template::TemplateStore;
+use crate::template::{Template, TemplateStore};
 
 const NOT_FOUND_PAGE: &str = "\
 <!doctype html>
@@ -37,6 +42,7 @@ struct AppState {
     max_markdown_bytes: u64,
     render_permits: Arc<Semaphore>,
     template: Arc<TemplateStore>,
+    page_cache: Option<cache::PageCache>,
 }
 
 #[cfg(test)]
@@ -49,21 +55,24 @@ pub fn app(
     index: Vec<String>,
     domains: Vec<String>,
     case_insensitive: bool,
-    max_file_mb: u64,
-    max_concurrent_renders: usize,
-    template_path: Option<PathBuf>,
+    markdown: config::Markdown,
+    cache: config::Cache,
 ) -> anyhow::Result<Router> {
     let root = root
         .canonicalize()
         .with_context(|| format!("failed to canonicalize content.root {}", root.display()))?;
+    let page_cache = cache
+        .enabled
+        .then(|| cache::new_cache(cache.max_mb.saturating_mul(1024 * 1024)));
     let router = Router::new().fallback(serve).with_state(AppState {
         root,
         index,
         domains,
         case_insensitive,
-        max_markdown_bytes: max_file_mb.saturating_mul(1024 * 1024),
-        render_permits: Arc::new(Semaphore::new(max_concurrent_renders)),
-        template: Arc::new(TemplateStore::new(template_path)?),
+        max_markdown_bytes: markdown.max_file_mb.saturating_mul(1024 * 1024),
+        render_permits: Arc::new(Semaphore::new(markdown.max_concurrent_renders)),
+        template: Arc::new(TemplateStore::new(markdown.template)?),
+        page_cache,
     });
 
     #[cfg(test)]
@@ -80,6 +89,7 @@ fn with_layers(router: Router) -> Router {
         .layer(CatchPanicLayer::new())
         .layer(middleware::from_fn(log_request))
         .layer(middleware::from_fn(add_nosniff))
+        .layer(CompressionLayer::new())
 }
 
 pub fn redirect_app(domains: Vec<String>, tls_port: u16) -> Router {
@@ -192,13 +202,7 @@ async fn serve(State(state): State<AppState>, request: Request) -> Response {
         state.case_insensitive,
     ) {
         Target::File(path) if markdown::is_markdown(&path) => {
-            serve_markdown(
-                path,
-                state.max_markdown_bytes,
-                state.template.clone(),
-                state.render_permits.clone(),
-            )
-            .await
+            serve_markdown(&state, path, request.method(), request.headers()).await
         }
         Target::File(path) => match ServeFile::new(path).oneshot(request).await {
             Ok(response) => response.into_response(),
@@ -217,41 +221,207 @@ async fn serve(State(state): State<AppState>, request: Request) -> Response {
 }
 
 async fn serve_markdown(
+    state: &AppState,
     path: PathBuf,
-    max_bytes: u64,
-    templates: Arc<TemplateStore>,
-    permits: Arc<Semaphore>,
+    method: &Method,
+    headers: &HeaderMap,
 ) -> Response {
-    let permit = match permits.acquire_owned().await {
-        Ok(permit) => permit,
-        Err(_) => {
-            return (StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable").into_response();
+    let metadata = match std::fs::metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            return if error.kind() == std::io::ErrorKind::NotFound {
+                (StatusCode::NOT_FOUND, Html(NOT_FOUND_PAGE)).into_response()
+            } else {
+                tracing::error!(%error, path = %path.display(), "failed to stat markdown file");
+                (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response()
+            };
         }
     };
-    match tokio::task::spawn_blocking(move || {
+    if metadata.len() > state.max_markdown_bytes {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "Payload Too Large").into_response();
+    }
+
+    let template = state.template.current();
+    let plain_etag = make_etag("identity", &metadata, template.hash());
+    let gzip_etag = make_etag("gzip", &metadata, template.hash());
+    let use_gzip = accepts_gzip(headers);
+    let etag = if use_gzip { &gzip_etag } else { &plain_etag };
+
+    if if_none_match(headers, etag) {
+        return markdown_response(StatusCode::NOT_MODIFIED, etag, false, Body::empty());
+    }
+
+    let key = Key {
+        path: path.clone(),
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+        template: template.hash(),
+    };
+    if method == Method::HEAD {
+        // Report the length only when it is already in the cache; never render.
+        let length = match &state.page_cache {
+            Some(cache) => cache.get(&key).await.map(|page| {
+                if use_gzip {
+                    page.gzip.len()
+                } else {
+                    page.plain.len()
+                }
+            }),
+            None => None,
+        };
+        let mut response = markdown_response(StatusCode::OK, etag, use_gzip, Body::empty());
+        if let Some(length) = length {
+            response.headers_mut().insert(
+                header::CONTENT_LENGTH,
+                HeaderValue::from_str(&length.to_string())
+                    .unwrap_or_else(|_| HeaderValue::from_static("0")),
+            );
+        }
+        return response;
+    }
+
+    let rendered: Result<Page, Arc<markdown::Error>> = match &state.page_cache {
+        Some(cache) => {
+            cache
+                .try_get_with(
+                    key,
+                    render_page(
+                        path,
+                        state.max_markdown_bytes,
+                        template,
+                        state.render_permits.clone(),
+                    ),
+                )
+                .await
+        }
+        None => render_page(
+            path,
+            state.max_markdown_bytes,
+            template,
+            state.render_permits.clone(),
+        )
+        .await
+        .map_err(Arc::new),
+    };
+
+    match rendered {
+        Ok(page) => {
+            let body = if use_gzip { page.gzip } else { page.plain };
+            markdown_response(StatusCode::OK, etag, use_gzip, Body::from(body))
+        }
+        Err(error) => markdown_error(&error),
+    }
+}
+
+async fn render_page(
+    path: PathBuf,
+    max_bytes: u64,
+    template: Arc<Template>,
+    permits: Arc<Semaphore>,
+) -> Result<Page, markdown::Error> {
+    let permit = permits
+        .acquire_owned()
+        .await
+        .map_err(|_| markdown::Error::TaskFailed)?;
+    tokio::task::spawn_blocking(move || {
         // Keep the permit until this render (including the file read) ends.
         let _permit = permit;
-        let template = templates.current();
-        markdown::render(&path, max_bytes, &template)
+        let html = markdown::render(&path, max_bytes, &template)?;
+        Page::new(html).map_err(markdown::Error::Io)
     })
     .await
-    {
-        Ok(Ok(html)) => Html(html).into_response(),
-        Ok(Err(markdown::Error::TooLarge)) => {
+    .map_err(|join_error| {
+        tracing::error!(%join_error, "markdown render task failed");
+        markdown::Error::TaskFailed
+    })?
+}
+
+fn markdown_error(error: &markdown::Error) -> Response {
+    match error {
+        markdown::Error::TooLarge => {
             (StatusCode::PAYLOAD_TOO_LARGE, "Payload Too Large").into_response()
         }
-        Ok(Err(markdown::Error::InvalidUtf8)) => {
-            (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response()
-        }
-        Ok(Err(markdown::Error::Io(error))) => {
+        markdown::Error::Io(error) => {
             tracing::error!(%error, "failed to read markdown file");
             (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response()
         }
-        Err(join_error) => {
-            tracing::error!(%join_error, "markdown render task failed");
+        markdown::Error::InvalidUtf8 | markdown::Error::TaskFailed => {
             (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response()
         }
     }
+}
+
+fn markdown_response(status: StatusCode, etag: &str, gzip: bool, body: Body) -> Response {
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    headers.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    headers.insert(
+        header::ETAG,
+        HeaderValue::from_str(etag).unwrap_or_else(|_| HeaderValue::from_static("\"\"")),
+    );
+    if gzip {
+        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+    response
+}
+
+/// Changes when the file, the template, the renderer or the encoding changes.
+fn make_etag(encoding: &str, metadata: &std::fs::Metadata, template_hash: u64) -> String {
+    let mut hasher = DefaultHasher::new();
+    metadata.len().hash(&mut hasher);
+    metadata.modified().ok().hash(&mut hasher);
+    template_hash.hash(&mut hasher);
+    env!("CARGO_PKG_VERSION").hash(&mut hasher);
+    markdown::RENDER_VERSION.hash(&mut hasher);
+    encoding.hash(&mut hasher);
+    format!("\"{:016x}\"", hasher.finish())
+}
+
+fn if_none_match(headers: &HeaderMap, etag: &str) -> bool {
+    headers.get_all(header::IF_NONE_MATCH).iter().any(|value| {
+        value.to_str().is_ok_and(|value| {
+            value.split(',').any(|tag| {
+                let tag = tag.trim();
+                tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == etag
+            })
+        })
+    })
+}
+
+/// True when gzip is acceptable and not explicitly refused with `q=0`.
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    let mut gzip = None;
+    let mut wildcard = None;
+    for value in headers.get_all(header::ACCEPT_ENCODING) {
+        let Ok(value) = value.to_str() else {
+            continue;
+        };
+        for item in value.split(',') {
+            let mut parts = item.trim().split(';');
+            let name = parts.next().unwrap_or("").trim();
+            let mut quality = 1.0f32;
+            for parameter in parts {
+                if let Some((parameter_name, value)) = parameter.trim().split_once('=')
+                    && parameter_name.trim().eq_ignore_ascii_case("q")
+                {
+                    // A malformed or zero quality is treated as "not acceptable".
+                    quality = value.trim().parse().unwrap_or(0.0);
+                }
+            }
+            match name.to_ascii_lowercase().as_str() {
+                "gzip" | "x-gzip" => gzip = Some(quality),
+                "*" => wildcard = Some(quality),
+                _ => {}
+            }
+        }
+    }
+    gzip.or(wildcard).is_some_and(|quality| quality > 0.0)
 }
 
 fn host_rejection(domains: &[String], headers: &HeaderMap, uri: &Uri) -> Option<Response> {
@@ -368,11 +538,24 @@ mod tests {
     use axum::body::{Body, to_bytes};
     use axum::http::{HeaderMap, Request as HttpRequest};
     use std::fs;
+    use std::path::Path;
 
     const HTML: &[u8] = b"<h1>hello</h1>";
 
     fn index() -> Vec<String> {
         ["index.md", "index.html"].map(String::from).to_vec()
+    }
+
+    fn app_with(root: &Path) -> Router {
+        app(
+            root.to_path_buf(),
+            index(),
+            vec![],
+            false,
+            config::Markdown::default(),
+            config::Cache::default(),
+        )
+        .unwrap()
     }
 
     fn build() -> (tempfile::TempDir, Router) {
@@ -404,7 +587,7 @@ mod tests {
         fs::write(dir.path().join("nested/a b.txt"), b"space").unwrap();
         fs::write(dir.path().join("nested/café.txt"), b"unicode").unwrap();
 
-        let router = app(dir.path().to_path_buf(), index(), vec![], false, 8, 2, None).unwrap();
+        let router = app_with(dir.path());
         (dir, router)
     }
 
@@ -425,6 +608,22 @@ mod tests {
             .unwrap()
             .to_vec();
         (status, headers, body)
+    }
+
+    async fn get_with_headers(router: &Router, uri: &str, headers: &[(&str, &str)]) -> Response {
+        let mut builder = HttpRequest::builder().uri(uri);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        send(router, builder.body(Body::empty()).unwrap()).await
+    }
+
+    fn gunzip(bytes: &[u8]) -> Vec<u8> {
+        use std::io::Read as _;
+        let mut decoder = flate2::read::GzDecoder::new(bytes);
+        let mut output = Vec::new();
+        decoder.read_to_end(&mut output).unwrap();
+        output
     }
 
     #[tokio::test]
@@ -500,11 +699,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("POKEDEX.md"), b"# Dex").unwrap();
 
-        let sensitive = app(dir.path().to_path_buf(), index(), vec![], false, 8, 2, None).unwrap();
+        let sensitive = app_with(dir.path());
         let (status, _, _) = get(&sensitive, "/pokedex.md").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
 
-        let insensitive = app(dir.path().to_path_buf(), index(), vec![], true, 8, 2, None).unwrap();
+        let insensitive = app(
+            dir.path().to_path_buf(),
+            index(),
+            vec![],
+            true,
+            config::Markdown::default(),
+            config::Cache::default(),
+        )
+        .unwrap();
         let (status, headers, body) = get(&insensitive, "/pokedex.md").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers[header::CONTENT_TYPE], "text/html; charset=utf-8");
@@ -525,9 +732,8 @@ mod tests {
             index(),
             domains,
             false,
-            8,
-            2,
-            None,
+            config::Markdown::default(),
+            config::Cache::default(),
         )
         .unwrap();
 
@@ -565,9 +771,8 @@ mod tests {
             index(),
             vec!["example.com".to_string()],
             false,
-            8,
-            2,
-            None,
+            config::Markdown::default(),
+            config::Cache::default(),
         )
         .unwrap();
 
@@ -613,9 +818,8 @@ mod tests {
             index(),
             vec!["example.com".to_string()],
             false,
-            8,
-            2,
-            None,
+            config::Markdown::default(),
+            config::Cache::default(),
         )
         .unwrap();
         let request = HttpRequest::builder()
@@ -629,7 +833,7 @@ mod tests {
             StatusCode::BAD_REQUEST
         );
 
-        let open = app(dir.path().to_path_buf(), index(), vec![], false, 8, 2, None).unwrap();
+        let open = app_with(dir.path());
         let request = HttpRequest::builder()
             .uri("/page.html")
             .header(header::HOST, "evil.test")
@@ -648,9 +852,8 @@ mod tests {
             index(),
             vec!["example.com".to_string()],
             false,
-            8,
-            2,
-            None,
+            config::Markdown::default(),
+            config::Cache::default(),
         )
         .unwrap();
 
@@ -757,7 +960,7 @@ mod tests {
     async fn empty_domain_list_accepts_any_host() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("page.html"), b"ok").unwrap();
-        let router = app(dir.path().to_path_buf(), index(), vec![], false, 8, 2, None).unwrap();
+        let router = app_with(dir.path());
 
         for host in [None, Some("evil.test")] {
             let mut builder = HttpRequest::builder().uri("/page.html");
@@ -781,9 +984,11 @@ mod tests {
             index(),
             vec![],
             false,
-            8,
-            2,
-            Some(template.clone()),
+            config::Markdown {
+                template: Some(template.clone()),
+                ..Default::default()
+            },
+            config::Cache::default(),
         )
         .unwrap();
         let (_, _, body) = get(&router, "/doc.md").await;
@@ -813,9 +1018,11 @@ mod tests {
                 index(),
                 vec![],
                 false,
-                8,
-                2,
-                Some(template)
+                config::Markdown {
+                    template: Some(template),
+                    ..Default::default()
+                },
+                config::Cache::default(),
             )
             .is_err()
         );
@@ -844,10 +1051,279 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repeat_requests_revalidate_with_etags() {
+        let (_dir, router) = build();
+        let (status, headers, body) = get(&router, "/doc.md").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.is_empty());
+        assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
+        assert_eq!(headers[header::VARY], "accept-encoding");
+        let etag = headers[header::ETAG].to_str().unwrap().to_string();
+
+        let response = get_with_headers(
+            &router,
+            "/doc.md",
+            &[(header::IF_NONE_MATCH.as_str(), &etag)],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(response.headers()[header::ETAG], etag.as_str());
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(body.is_empty());
+
+        let response = get_with_headers(&router, "/doc.md", &[("accept-encoding", "gzip")]).await;
+        let gzip_etag = response.headers()[header::ETAG]
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(gzip_etag, etag);
+        let response = get_with_headers(
+            &router,
+            "/doc.md",
+            &[
+                ("accept-encoding", "gzip"),
+                (header::IF_NONE_MATCH.as_str(), &gzip_etag),
+            ],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+    }
+
+    #[tokio::test]
+    async fn etags_change_with_the_file_and_template() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("doc.md"), b"# Doc").unwrap();
+        let template = dir.path().join("template.html");
+        fs::write(
+            &template,
+            "<title>{{title}}</title><main>{{content}}</main>",
+        )
+        .unwrap();
+        let router = app(
+            dir.path().to_path_buf(),
+            index(),
+            vec![],
+            false,
+            config::Markdown {
+                template: Some(template.clone()),
+                ..Default::default()
+            },
+            config::Cache::default(),
+        )
+        .unwrap();
+
+        let (_, headers, _) = get(&router, "/doc.md").await;
+        let first = headers[header::ETAG].clone();
+
+        fs::write(dir.path().join("doc.md"), b"# Doc changed").unwrap();
+        let (_, headers, _) = get(&router, "/doc.md").await;
+        let second = headers[header::ETAG].clone();
+        assert_ne!(first, second);
+
+        fs::write(
+            &template,
+            "<title>{{title}}</title><article>{{content}}</article>",
+        )
+        .unwrap();
+        let (_, headers, _) = get(&router, "/doc.md").await;
+        let third = headers[header::ETAG].clone();
+        assert_ne!(second, third);
+    }
+
+    #[tokio::test]
+    async fn head_requests_do_not_render() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("doc.md"), b"# Doc").unwrap();
+        let path = fs::canonicalize(dir.path().join("doc.md")).unwrap();
+        let router = app_with(dir.path());
+
+        let response = send(
+            &router,
+            HttpRequest::builder()
+                .method(Method::HEAD)
+                .uri("/doc.md")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().contains_key(header::ETAG));
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(body.is_empty());
+        assert_eq!(markdown::render_count(&path), 0);
+
+        let (status, _, body) = get(&router, "/doc.md").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(markdown::render_count(&path), 1);
+
+        let response = send(
+            &router,
+            HttpRequest::builder()
+                .method(Method::HEAD)
+                .uri("/doc.md")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            response.headers()[header::CONTENT_LENGTH],
+            body.len().to_string()
+        );
+        assert_eq!(markdown::render_count(&path), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_misses_render_once() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("doc.md"), b"# Doc\n\nText").unwrap();
+        let path = fs::canonicalize(dir.path().join("doc.md")).unwrap();
+        let router = app_with(dir.path());
+
+        let mut tasks = Vec::new();
+        for _ in 0..100 {
+            let router = router.clone();
+            tasks.push(tokio::spawn(async move {
+                let request = HttpRequest::builder()
+                    .uri("/doc.md")
+                    .body(Body::empty())
+                    .unwrap();
+                router.oneshot(request).await.unwrap().status()
+            }));
+        }
+        for task in tasks {
+            assert_eq!(task.await.unwrap(), StatusCode::OK);
+        }
+        assert_eq!(markdown::render_count(&path), 1);
+    }
+
+    #[tokio::test]
+    async fn deleted_markdown_returns_404_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("gone.md"), b"# Gone").unwrap();
+        let router = app_with(dir.path());
+
+        let (status, _, _) = get(&router, "/gone.md").await;
+        assert_eq!(status, StatusCode::OK);
+
+        fs::remove_file(dir.path().join("gone.md")).unwrap();
+        let (status, _, _) = get(&router, "/gone.md").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn serves_markdown_with_the_cache_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("doc.md"), b"# Doc").unwrap();
+        let router = app(
+            dir.path().to_path_buf(),
+            index(),
+            vec![],
+            false,
+            config::Markdown::default(),
+            config::Cache {
+                enabled: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        for _ in 0..2 {
+            let (status, _, body) = get(&router, "/doc.md").await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(String::from_utf8_lossy(&body).contains("<h1 id=\"doc\">Doc</h1>"));
+        }
+    }
+
+    #[tokio::test]
+    async fn serves_gzip_markdown_when_accepted() {
+        let (_dir, router) = build();
+        let response = get_with_headers(&router, "/doc.md", &[("accept-encoding", "gzip")]).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_ENCODING], "gzip");
+        assert_eq!(response.headers()[header::VARY], "accept-encoding");
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-cache");
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&body[..2], &[0x1f, 0x8b]);
+        let html = String::from_utf8(gunzip(&body)).unwrap();
+        assert!(html.contains("<h1 id=\"docs\">Docs</h1>"));
+
+        for value in ["gzip;q=0", "gzip;Q=0", "gzip; q=0.0", "identity", "br"] {
+            let response =
+                get_with_headers(&router, "/doc.md", &[("accept-encoding", value)]).await;
+            assert!(
+                response.headers().get(header::CONTENT_ENCODING).is_none(),
+                "{value}"
+            );
+        }
+        let response =
+            get_with_headers(&router, "/doc.md", &[("accept-encoding", "gzip;q=0.5")]).await;
+        assert_eq!(response.headers()[header::CONTENT_ENCODING], "gzip");
+        let response = get_with_headers(&router, "/doc.md", &[("accept-encoding", "*")]).await;
+        assert_eq!(response.headers()[header::CONTENT_ENCODING], "gzip");
+    }
+
+    #[tokio::test]
+    async fn pokedex_gzip_is_under_100_kb() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let router = app_with(&fixtures);
+
+        let response =
+            get_with_headers(&router, "/POKEDEX.md", &[("accept-encoding", "gzip")]).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(body.len() < 100 * 1024, "gzip is {} bytes", body.len());
+    }
+
+    #[tokio::test]
+    async fn compresses_large_static_text_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "console.log('hello');\n".repeat(50);
+        fs::write(dir.path().join("app.js"), &text).unwrap();
+        let router = app_with(dir.path());
+
+        let response = get_with_headers(&router, "/app.js", &[("accept-encoding", "gzip")]).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_ENCODING], "gzip");
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(gunzip(&body), text.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn range_requests_are_not_compressed() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "abcdefghij".repeat(20);
+        fs::write(dir.path().join("big.txt"), &text).unwrap();
+        let router = app_with(dir.path());
+
+        let response = get_with_headers(
+            &router,
+            "/big.txt",
+            &[("accept-encoding", "gzip"), ("range", "bytes=10-19")],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert!(response.headers().get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes 10-19/200");
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&body[..], b"abcdefghij");
+    }
+
+    #[tokio::test]
     async fn rejects_oversized_markdown() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("big.md"), b"# big").unwrap();
-        let router = app(dir.path().to_path_buf(), index(), vec![], false, 0, 2, None).unwrap();
+        let router = app(
+            dir.path().to_path_buf(),
+            index(),
+            vec![],
+            false,
+            config::Markdown {
+                max_file_mb: 0,
+                ..Default::default()
+            },
+            config::Cache::default(),
+        )
+        .unwrap();
         let (status, _, _) = get(&router, "/big.md").await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     }
@@ -856,7 +1332,7 @@ mod tests {
     async fn invalid_utf8_markdown_returns_500() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("bad.md"), [0xff, 0xfe]).unwrap();
-        let router = app(dir.path().to_path_buf(), index(), vec![], false, 8, 2, None).unwrap();
+        let router = app_with(dir.path());
         let (status, _, _) = get(&router, "/bad.md").await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     }
@@ -1015,7 +1491,7 @@ mod tests {
             dir.path().join("link.txt"),
         )
         .unwrap();
-        let router = app(dir.path().to_path_buf(), index(), vec![], false, 8, 2, None).unwrap();
+        let router = app_with(dir.path());
 
         let (status, _, body) = get(&router, "/link.txt").await;
         assert_eq!(status, StatusCode::NOT_FOUND);

@@ -1,4 +1,5 @@
 use std::fs::Metadata;
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
@@ -111,6 +112,7 @@ pub struct Template {
     prefix: String,
     middle: String,
     suffix: String,
+    hash: u64,
 }
 
 impl Template {
@@ -135,11 +137,20 @@ impl Template {
             "markdown.template must place {{{{title}}}} before {{{{content}}}}"
         );
 
+        let mut hasher = DefaultHasher::new();
+        source.hash(&mut hasher);
+
         Ok(Self {
             prefix: source[..title].to_string(),
             middle: source[title + TITLE.len()..content].to_string(),
             suffix: source[content + CONTENT.len()..].to_string(),
+            hash: hasher.finish(),
         })
+    }
+
+    /// Identifies this template's source, for cache keys and ETags.
+    pub fn hash(&self) -> u64 {
+        self.hash
     }
 
     #[cfg(test)]
@@ -244,6 +255,16 @@ mod tests {
     fn built_in_template_is_valid() {
         let template = load(None).unwrap();
         assert!(template.render("T", "C").contains("C"));
+    }
+
+    #[test]
+    fn hashes_the_template_source() {
+        let one = Template::parse(SIMPLE).unwrap();
+        assert_eq!(one.hash(), Template::parse(SIMPLE).unwrap().hash());
+        assert_ne!(
+            one.hash(),
+            Template::parse("{{title}}{{content}}x").unwrap().hash()
+        );
     }
 
     #[test]

@@ -324,7 +324,7 @@ Then use this prompt: *"Read AGENTS.md. Use docs/PLAN.md for reference. Implemen
 - Render time and peak memory on your server are recorded. Compare them with the test results above.
 - A static file still loads quickly while 50 requests for the 1.4 MB page are running.
 
-### T13 · Caching with compressed pages
+### T13 · Caching with compressed pages — Done
 
 **Build**
 
@@ -339,7 +339,7 @@ Then use this prompt: *"Read AGENTS.md. Use docs/PLAN.md for reference. Implemen
 - Tests prove one render for 100 concurrent misses. Deleted files return 404 at once.
 - The gzip response for POKEDEX.md is under 100 KB.
 
-### T14 · Compression and speed
+### T14 · Compression and speed — Done
 
 **Build**
 

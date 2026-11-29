@@ -10,6 +10,8 @@ pub enum Error {
     TooLarge,
     InvalidUtf8,
     Io(std::io::Error),
+    /// The render task failed or its semaphore closed.
+    TaskFailed,
 }
 
 pub fn is_markdown(path: &Path) -> bool {
@@ -18,7 +20,41 @@ pub fn is_markdown(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
 }
 
+#[cfg(test)]
+pub(crate) fn render_count(path: &Path) -> usize {
+    render_counts::get(path)
+}
+
+/// Test-only per-file render counter, so tests can prove once-only rendering.
+#[cfg(test)]
+mod render_counts {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex, MutexGuard};
+
+    static COUNTS: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Default::default);
+
+    fn lock() -> MutexGuard<'static, HashMap<PathBuf, usize>> {
+        COUNTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn record(path: &Path) {
+        *lock().entry(path.to_path_buf()).or_default() += 1;
+    }
+
+    pub fn get(path: &Path) -> usize {
+        lock().get(path).copied().unwrap_or(0)
+    }
+}
+
+/// Bump when rendered output can change for the same source and template.
+pub const RENDER_VERSION: u32 = 1;
+
 pub fn render(path: &Path, max_bytes: u64, template: &Template) -> Result<String, Error> {
+    #[cfg(test)]
+    render_counts::record(path);
     let metadata = std::fs::metadata(path).map_err(Error::Io)?;
     if metadata.len() > max_bytes {
         return Err(Error::TooLarge);
