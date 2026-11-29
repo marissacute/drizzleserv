@@ -250,7 +250,7 @@ Then use this prompt: *"Read AGENTS.md. Use docs/PLAN.md for reference. Implemen
 - Editing a file shows up on refresh without a restart.
 - Other file types behave as before.
 
-### T08 · Inline HTML and JavaScript
+### T08 · Inline HTML and JavaScript — Done
 
 **Build**
 
@@ -352,7 +352,7 @@ Then use this prompt: *"Read AGENTS.md. Use docs/PLAN.md for reference. Implemen
 - `BENCHMARKS.md` records hardware, commands, requests per second, p50 and p99 latency, and memory.
 - Proposed first target on your server: p99 under 10 ms for the cached, gzipped POKEDEX.md, tested locally with 50 connections. This is a goal, not a measured result.
 
-### T15 · Hardening and release
+### T15 · Hardening and release — Done
 
 **Build**
 
@@ -366,7 +366,7 @@ Then use this prompt: *"Read AGENTS.md. Use docs/PLAN.md for reference. Implemen
 - A fresh Ubuntu VM works by following only the README.
 - Stalled connections are closed, and `systemctl stop` finishes within 10 seconds during a large download.
 
-### T16 · Later: built-in HTTPS
+### T16 · Later: built-in HTTPS — Done
 
 **Build**
 

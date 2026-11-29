@@ -32,5 +32,8 @@ RestrictSUIDSGID=true
 LockPersonality=true
 MemoryDenyWriteExecute=true
 
+# ACME certificate state (also creates /var/lib/drizzleserv)
+StateDirectory=drizzleserv
+
 [Install]
 WantedBy=multi-user.target

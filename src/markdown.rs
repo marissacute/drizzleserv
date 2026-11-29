@@ -213,6 +213,14 @@ mod tests {
         render(&path, 8 * 1024 * 1024, &builtin_template()).unwrap()
     }
 
+    fn assert_html_fixture(name: &str) {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let template = Template::parse("<title>{{title}}</title><main>{{content}}</main>").unwrap();
+        let actual = render(&dir.join(format!("{name}.md")), 8 * 1024 * 1024, &template).unwrap();
+        let expected = fs::read_to_string(dir.join(format!("{name}.html"))).unwrap();
+        assert_eq!(actual, expected, "{name}");
+    }
+
     fn heading_ids(html: &str) -> HashSet<String> {
         let mut ids = HashSet::new();
         for level in 1..=6 {
@@ -422,6 +430,31 @@ mod tests {
         let html = rendered_fixture("inline.md");
         assert!(html.contains("<br"));
         assert!(html.contains("<sub><a href=\"https://example.com\">a link</a></sub>"));
+    }
+
+    #[test]
+    fn script_blocks_stay_unchanged() {
+        assert_html_fixture("html_script");
+    }
+
+    #[test]
+    fn style_comments_and_inline_html_survive() {
+        assert_html_fixture("html_style");
+    }
+
+    #[test]
+    fn markdown_in_divs_follows_blank_lines() {
+        assert_html_fixture("html_div");
+    }
+
+    #[test]
+    fn html_in_code_is_escaped() {
+        assert_html_fixture("html_code");
+    }
+
+    #[test]
+    fn button_and_script_survive() {
+        assert_html_fixture("html_button");
     }
 
     #[test]

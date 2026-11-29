@@ -48,6 +48,32 @@ pub struct Server {
     pub port: u16,
     #[serde(default)]
     pub domains: Vec<String>,
+    #[serde(default)]
+    pub tls: Option<Tls>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Tls {
+    pub port: u16,
+    pub cert: Option<PathBuf>,
+    pub key: Option<PathBuf>,
+    pub email: Option<String>,
+    pub staging: bool,
+    pub cache: Option<PathBuf>,
+}
+
+impl Default for Tls {
+    fn default() -> Self {
+        Self {
+            port: 443,
+            cert: None,
+            key: None,
+            email: None,
+            staging: false,
+            cache: None,
+        }
+    }
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -97,6 +123,23 @@ impl Config {
         if !metadata.is_dir() {
             anyhow::bail!("content.root {} is not a directory", root.display());
         }
+
+        if let Some(tls) = &self.server.tls {
+            anyhow::ensure!(
+                !self.server.domains.is_empty(),
+                "server.domains must be set when server.tls is enabled"
+            );
+            anyhow::ensure!(
+                tls.cert.is_some() == tls.key.is_some(),
+                "server.tls.cert and server.tls.key must be set together"
+            );
+            anyhow::ensure!(tls.port != 0, "server.tls.port must not be 0");
+            anyhow::ensure!(
+                tls.port != self.server.port,
+                "server.tls.port must differ from server.port"
+            );
+        }
+
         Ok(())
     }
 }
@@ -149,6 +192,68 @@ content:
         );
         let config = Config::parse(&yaml).unwrap();
         assert_eq!(config.server.domains, ["example.com", "www.example.com"]);
+    }
+
+    #[test]
+    fn parses_manual_tls() {
+        let yaml = VALID.replace(
+            "  port: 8080",
+            "  port: 8080\n  domains: [example.com]\n  tls:\n    cert: /etc/drizzleserv/cert.pem\n    key: /etc/drizzleserv/key.pem",
+        );
+        let config = Config::parse(&yaml).unwrap();
+        config.check().unwrap();
+        let tls = config.server.tls.as_ref().unwrap();
+        assert_eq!(tls.port, 443);
+        assert_eq!(
+            tls.cert.as_deref(),
+            Some(Path::new("/etc/drizzleserv/cert.pem"))
+        );
+        assert_eq!(
+            tls.key.as_deref(),
+            Some(Path::new("/etc/drizzleserv/key.pem"))
+        );
+    }
+
+    #[test]
+    fn parses_acme_tls() {
+        let yaml = VALID.replace(
+            "  port: 8080",
+            "  port: 8080\n  domains: [example.com]\n  tls:\n    email: admin@example.com\n    staging: true",
+        );
+        let config = Config::parse(&yaml).unwrap();
+        config.check().unwrap();
+        let tls = config.server.tls.as_ref().unwrap();
+        assert_eq!(tls.port, 443);
+        assert!(tls.cert.is_none());
+        assert_eq!(tls.email.as_deref(), Some("admin@example.com"));
+        assert!(tls.staging);
+    }
+
+    #[test]
+    fn rejects_bad_tls_config() {
+        let without_domains = VALID.replace(
+            "  port: 8080",
+            "  port: 8080\n  tls:\n    email: admin@example.com",
+        );
+        assert!(Config::parse(&without_domains).unwrap().check().is_err());
+
+        let half_manual = VALID.replace(
+            "  port: 8080",
+            "  port: 8080\n  domains: [example.com]\n  tls:\n    cert: /etc/drizzleserv/cert.pem",
+        );
+        assert!(Config::parse(&half_manual).unwrap().check().is_err());
+
+        let same_port = VALID.replace(
+            "  port: 8080",
+            "  port: 8080\n  domains: [example.com]\n  tls:\n    port: 8080",
+        );
+        assert!(Config::parse(&same_port).unwrap().check().is_err());
+
+        let zero_port = VALID.replace(
+            "  port: 8080",
+            "  port: 8080\n  domains: [example.com]\n  tls:\n    port: 0",
+        );
+        assert!(Config::parse(&zero_port).unwrap().check().is_err());
     }
 
     #[test]

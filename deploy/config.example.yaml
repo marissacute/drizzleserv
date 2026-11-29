@@ -2,7 +2,16 @@
 server:
   bind: "0.0.0.0"  # address to listen on
   port: 80
-  domains: []  # accepted Host names; [] accepts any
+  domains: []  # accepted Host names; required for TLS; [] accepts any
+  # Enable HTTPS. With cert and key, your own PEM files are used.
+  # Without them, the server obtains and renews certificates from Let's Encrypt.
+  # tls:
+  #   port: 443
+  #   cert: /etc/drizzleserv/fullchain.pem
+  #   key: /etc/drizzleserv/privkey.pem
+  #   email: admin@example.com    # optional ACME contact
+  #   staging: false              # true uses the Let's Encrypt staging service
+  #   cache: /var/lib/drizzleserv/acme  # optional; default shown
 content:
   root: /var/www/md
   index: [index.md, index.html, index.htm]

@@ -1,20 +1,23 @@
 use std::net::Ipv6Addr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::Context as _;
 use axum::{
     Router,
     extract::{Request, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
+    middleware::{self, Next},
     response::{Html, IntoResponse, Response},
 };
 use tower::ServiceExt as _;
+use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::services::ServeFile;
 
 use crate::markdown;
 use crate::resolve::{Target, resolve};
-use crate::template::{self, Template};
+use crate::template::TemplateStore;
 
 const NOT_FOUND_PAGE: &str = "\
 <!doctype html>
@@ -31,7 +34,12 @@ struct AppState {
     domains: Vec<String>,
     case_insensitive: bool,
     max_markdown_bytes: u64,
-    template: Arc<Template>,
+    template: Arc<TemplateStore>,
+}
+
+#[cfg(test)]
+async fn panic_handler() -> Response {
+    panic!("test panic")
 }
 
 pub fn app(
@@ -45,18 +53,115 @@ pub fn app(
     let root = root
         .canonicalize()
         .with_context(|| format!("failed to canonicalize content.root {}", root.display()))?;
-    Ok(Router::new().fallback(serve).with_state(AppState {
+    let router = Router::new().fallback(serve).with_state(AppState {
         root,
         index,
         domains,
         case_insensitive,
         max_markdown_bytes: max_file_mb.saturating_mul(1024 * 1024),
-        template: Arc::new(template::load(template_path.as_deref())?),
-    }))
+        template: Arc::new(TemplateStore::new(template_path)?),
+    });
+
+    #[cfg(test)]
+    let router = {
+        use axum::routing::get;
+        router.route("/panic", get(panic_handler))
+    };
+
+    Ok(with_layers(router))
+}
+
+fn with_layers(router: Router) -> Router {
+    router
+        .layer(CatchPanicLayer::new())
+        .layer(middleware::from_fn(log_request))
+        .layer(middleware::from_fn(add_nosniff))
+}
+
+pub fn redirect_app(domains: Vec<String>, tls_port: u16) -> Router {
+    with_layers(
+        Router::new()
+            .fallback(redirect_to_https)
+            .with_state(RedirectState {
+                domains: Arc::new(domains),
+                tls_port,
+            }),
+    )
+}
+
+#[derive(Clone)]
+struct RedirectState {
+    domains: Arc<Vec<String>>,
+    tls_port: u16,
+}
+
+async fn redirect_to_https(State(state): State<RedirectState>, request: Request) -> Response {
+    let method = request.method();
+    if method != Method::GET && method != Method::HEAD {
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(header::ALLOW, "GET, HEAD")],
+            "Method Not Allowed",
+        )
+            .into_response();
+    }
+
+    let domain = match matched_domain(&state.domains, request.headers(), request.uri()) {
+        Ok(domain) => domain,
+        Err((status, message)) => return (status, message).into_response(),
+    };
+
+    let authority = if domain.contains(':') {
+        format!("[{domain}]")
+    } else {
+        domain
+    };
+    let mut location = format!("https://{authority}");
+    if state.tls_port != 443 {
+        location.push_str(&format!(":{}", state.tls_port));
+    }
+    let path = request.uri().path();
+    location.push_str(if path.is_empty() { "/" } else { path });
+    if let Some(query) = request.uri().query() {
+        location.push('?');
+        location.push_str(query);
+    }
+
+    match HeaderValue::from_str(&location) {
+        Ok(location) => {
+            let mut response = StatusCode::PERMANENT_REDIRECT.into_response();
+            response.headers_mut().insert(header::LOCATION, location);
+            response
+        }
+        Err(_) => (StatusCode::BAD_REQUEST, "Bad Request").into_response(),
+    }
+}
+
+async fn log_request(request: Request, next: Next) -> Response {
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    let started = Instant::now();
+    let response = next.run(request).await;
+    tracing::info!(
+        method = %method,
+        path = %path,
+        status = response.status().as_u16(),
+        duration_ms = started.elapsed().as_millis() as u64,
+    );
+    response
+}
+
+async fn add_nosniff(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
 }
 
 async fn serve(State(state): State<AppState>, request: Request) -> Response {
-    if let Some(response) = host_rejection(&state.domains, request.headers()) {
+    if let Some(response) = host_rejection(&state.domains, request.headers(), request.uri()) {
         return response;
     }
 
@@ -95,8 +200,13 @@ async fn serve(State(state): State<AppState>, request: Request) -> Response {
     }
 }
 
-async fn serve_markdown(path: PathBuf, max_bytes: u64, template: Arc<Template>) -> Response {
-    match tokio::task::spawn_blocking(move || markdown::render(&path, max_bytes, &template)).await {
+async fn serve_markdown(path: PathBuf, max_bytes: u64, templates: Arc<TemplateStore>) -> Response {
+    match tokio::task::spawn_blocking(move || {
+        let template = templates.current();
+        markdown::render(&path, max_bytes, &template)
+    })
+    .await
+    {
         Ok(Ok(html)) => Html(html).into_response(),
         Ok(Err(markdown::Error::TooLarge)) => {
             (StatusCode::PAYLOAD_TOO_LARGE, "Payload Too Large").into_response()
@@ -115,34 +225,52 @@ async fn serve_markdown(path: PathBuf, max_bytes: u64, template: Arc<Template>) 
     }
 }
 
-fn host_rejection(domains: &[String], headers: &HeaderMap) -> Option<Response> {
-    let hosts = headers.get_all(header::HOST);
-    let mut values = hosts.iter();
-    let host = values.next();
-    if values.next().is_some() {
-        return Some((StatusCode::BAD_REQUEST, "Bad Request").into_response());
-    }
-
+fn host_rejection(domains: &[String], headers: &HeaderMap, uri: &Uri) -> Option<Response> {
     if domains.is_empty() {
-        return None;
+        return has_duplicate_host(headers)
+            .then(|| (StatusCode::BAD_REQUEST, "Bad Request").into_response());
     }
 
-    let Some(host) = host
-        .and_then(|value| value.to_str().ok())
-        .and_then(normalize_host)
-    else {
-        return Some((StatusCode::BAD_REQUEST, "Bad Request").into_response());
+    matched_domain(domains, headers, uri)
+        .err()
+        .map(|(status, message)| (status, message).into_response())
+}
+
+type HostRejection = (StatusCode, &'static str);
+
+fn request_host(headers: &HeaderMap, uri: &Uri) -> Result<String, HostRejection> {
+    if has_duplicate_host(headers) {
+        return Err((StatusCode::BAD_REQUEST, "Bad Request"));
+    }
+
+    let raw = match uri.authority() {
+        Some(authority) => authority.as_str(),
+        None => headers
+            .get(header::HOST)
+            .and_then(|value| value.to_str().ok())
+            .ok_or((StatusCode::BAD_REQUEST, "Bad Request"))?,
     };
 
-    if domains
+    normalize_host(raw).ok_or((StatusCode::BAD_REQUEST, "Bad Request"))
+}
+
+fn matched_domain(
+    domains: &[String],
+    headers: &HeaderMap,
+    uri: &Uri,
+) -> Result<String, HostRejection> {
+    let host = request_host(headers, uri)?;
+    domains
         .iter()
         .filter_map(|domain| normalize_host(domain))
-        .any(|domain| domain.eq_ignore_ascii_case(&host))
-    {
-        None
-    } else {
-        Some((StatusCode::MISDIRECTED_REQUEST, "Misdirected Request").into_response())
-    }
+        .find(|domain| domain.eq_ignore_ascii_case(&host))
+        .ok_or((StatusCode::MISDIRECTED_REQUEST, "Misdirected Request"))
+}
+
+fn has_duplicate_host(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(header::HOST).iter();
+    let _ = values.next();
+    values.next().is_some()
 }
 
 /// Strips the port, a trailing dot and IPv6 brackets from a Host value.
@@ -268,6 +396,27 @@ mod tests {
             .unwrap()
             .to_vec();
         (status, headers, body)
+    }
+
+    #[tokio::test]
+    async fn adds_nosniff_header() {
+        let (_dir, router) = build();
+
+        let (status, headers, _) = get(&router, "/page.html").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+
+        let (status, headers, _) = get(&router, "/missing").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    }
+
+    #[tokio::test]
+    async fn catches_handler_panics() {
+        let (_dir, router) = build();
+        let (status, headers, _) = get(&router, "/panic").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     }
 
     #[tokio::test]
@@ -451,6 +600,119 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn checks_the_uri_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("page.html"), b"ok").unwrap();
+        let router = app(
+            dir.path().to_path_buf(),
+            index(),
+            vec!["example.com".to_string()],
+            false,
+            8,
+            None,
+        )
+        .unwrap();
+
+        let request = HttpRequest::builder()
+            .uri("https://example.com/page.html")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(&router, request).await.status(), StatusCode::OK);
+
+        let request = HttpRequest::builder()
+            .uri("https://evil.test/page.html")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            send(&router, request).await.status(),
+            StatusCode::MISDIRECTED_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn redirects_http_to_https() {
+        let router = redirect_app(vec!["example.com".to_string()], 443);
+
+        let response = send(
+            &router,
+            HttpRequest::builder()
+                .uri("/page?x=1")
+                .header(header::HOST, "EXAMPLE.COM:8080")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::PERMANENT_REDIRECT);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            "https://example.com/page?x=1"
+        );
+        assert_eq!(
+            response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+            "nosniff"
+        );
+
+        let response = send(
+            &router,
+            HttpRequest::builder()
+                .uri("https://example.com/page")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::PERMANENT_REDIRECT);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            "https://example.com/page"
+        );
+
+        let response = send(
+            &router,
+            HttpRequest::builder()
+                .uri("/")
+                .header(header::HOST, "evil.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::MISDIRECTED_REQUEST);
+
+        let response = send(
+            &router,
+            HttpRequest::builder().uri("/").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let response = send(
+            &router,
+            HttpRequest::builder()
+                .method(Method::POST)
+                .uri("/")
+                .header(header::HOST, "example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        let router = redirect_app(vec!["example.com".to_string()], 8443);
+        let response = send(
+            &router,
+            HttpRequest::builder()
+                .uri("/x")
+                .header(header::HOST, "example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            "https://example.com:8443/x"
+        );
+    }
+
+    #[tokio::test]
     async fn empty_domain_list_accepts_any_host() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("page.html"), b"ok").unwrap();
@@ -467,13 +729,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn custom_template_applies_after_restart() {
+    async fn custom_template_reloads_without_restart() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("doc.md"), b"# Doc").unwrap();
         let template = dir.path().join("template.html");
 
         fs::write(&template, "<p>one {{title}} | {{content}}</p>").unwrap();
-        let first = app(
+        let router = app(
             dir.path().to_path_buf(),
             index(),
             vec![],
@@ -482,24 +744,20 @@ mod tests {
             Some(template.clone()),
         )
         .unwrap();
-        let (_, _, body) = get(&first, "/doc.md").await;
+        let (_, _, body) = get(&router, "/doc.md").await;
         assert!(String::from_utf8_lossy(&body).contains("<p>one Doc |"));
 
-        fs::write(&template, "<p>two {{title}} | {{content}}</p>").unwrap();
-        let (_, _, body) = get(&first, "/doc.md").await;
-        assert!(String::from_utf8_lossy(&body).contains("<p>one Doc |"));
+        fs::write(&template, "<p>two-longer {{title}} | {{content}}</p>").unwrap();
+        let (_, _, body) = get(&router, "/doc.md").await;
+        assert!(String::from_utf8_lossy(&body).contains("<p>two-longer Doc |"));
 
-        let second = app(
-            dir.path().to_path_buf(),
-            index(),
-            vec![],
-            false,
-            8,
-            Some(template),
-        )
-        .unwrap();
-        let (_, _, body) = get(&second, "/doc.md").await;
-        assert!(String::from_utf8_lossy(&body).contains("<p>two Doc |"));
+        fs::write(&template, "<p>bad</p>").unwrap();
+        let (_, _, body) = get(&router, "/doc.md").await;
+        assert!(String::from_utf8_lossy(&body).contains("<p>two-longer Doc |"));
+
+        fs::write(&template, "<p>three {{title}} | {{content}}</p>").unwrap();
+        let (_, _, body) = get(&router, "/doc.md").await;
+        assert!(String::from_utf8_lossy(&body).contains("<p>three Doc |"));
     }
 
     #[test]

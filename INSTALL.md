@@ -2,6 +2,8 @@
 
 This guide installs drizzleserv as an unprivileged systemd service on Ubuntu 24.04 or 26.04 (x86_64). The service serves Markdown and static files from `/var/www/md` on port 80.
 
+This page is the manual, step-by-step path. For the scripted install via `deploy/install.sh`, see [README.md](README.md).
+
 Run the commands from the project folder (the one containing `Cargo.toml`).
 
 ## Requirements
@@ -65,7 +67,9 @@ server:
   domains: [example.com, www.example.com]
 ```
 
-`markdown.template` can point to an HTML file with `{{title}}` and `{{content}}` once each, in that order. `null` uses the built-in page. The file is read at startup, so restart after changing it.
+`markdown.template` can point to an HTML file with `{{title}}` and `{{content}}` once each, in that order. `null` uses the built-in page. The template file is re-read when it changes; an invalid edit keeps serving the previous version. Changing the path in the config needs a restart.
+
+HTTPS is opt-in. Add `server.domains` and a `server.tls` block. With `cert` and `key`, your own PEM files are used; without them, the server obtains and renews Let's Encrypt certificates. The ACME cache lives under the unit's `StateDirectory` (`/var/lib/drizzleserv/acme`). Keep certificates, keys and the cache outside `content.root`, and restart after a manual certificate renewal. The full TLS config and the staging option are in [README.md](README.md).
 
 Edit the file if needed:
 
@@ -141,7 +145,7 @@ sudo install -m 755 target/release/drizzleserv /usr/local/bin/drizzleserv
 sudo systemctl restart drizzleserv
 ```
 
-Content edits need no restart. Config changes do.
+Content and template edits need no restart. Config changes do.
 
 ## Uninstall
 
@@ -164,13 +168,14 @@ sudo userdel drizzleserv
 
 ```bash
 sudo ufw allow 80/tcp
+sudo ufw allow 443/tcp
 ```
 
 Allow SSH before enabling `ufw`. A cloud provider may have its own firewall too.
 
 ## Before going public
 
-- Version 1 speaks plain HTTP. Put it behind a proxy or wait for built-in TLS.
+- HTTPS is opt-in with `server.tls`; see [README.md](README.md). Without it the site is plain HTTP.
 - Raw HTML in Markdown runs unfiltered. Only the server admin should be able to write to the content folder, and do not keep secrets there.
 - `ProtectHome=true` hides `/home` from the service. Keep the content in `/var/www/md`.
 

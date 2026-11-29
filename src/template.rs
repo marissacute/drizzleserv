@@ -1,10 +1,111 @@
-use std::path::Path;
+use std::fs::Metadata;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::SystemTime;
 
 use anyhow::Context as _;
 
 const DEFAULT_TEMPLATE: &str = include_str!("default.html");
 const TITLE: &str = "{{title}}";
 const CONTENT: &str = "{{content}}";
+
+pub struct TemplateStore {
+    path: Option<PathBuf>,
+    loaded: Mutex<Loaded>,
+}
+
+struct Loaded {
+    stamp: Option<Stamp>,
+    template: Arc<Template>,
+    missing: bool,
+}
+
+#[derive(PartialEq)]
+struct Stamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+impl Stamp {
+    fn of(metadata: &Metadata) -> Self {
+        Self {
+            modified: metadata.modified().ok(),
+            len: metadata.len(),
+        }
+    }
+}
+
+impl TemplateStore {
+    pub fn new(path: Option<PathBuf>) -> anyhow::Result<Self> {
+        let template = Arc::new(load(path.as_deref())?);
+        let stamp = path
+            .as_ref()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .map(|metadata| Stamp::of(&metadata));
+        Ok(Self {
+            path,
+            loaded: Mutex::new(Loaded {
+                stamp,
+                template,
+                missing: false,
+            }),
+        })
+    }
+
+    pub fn current(&self) -> Arc<Template> {
+        let Some(path) = &self.path else {
+            return self.lock().template.clone();
+        };
+
+        // shortcut: mtime + length detect edits; a same-size edit within one
+        // filesystem timestamp tick needs another change or a restart.
+        let Ok(metadata) = std::fs::metadata(path) else {
+            let mut loaded = self.lock();
+            if !loaded.missing {
+                loaded.missing = true;
+                tracing::error!(
+                    path = %path.display(),
+                    "cannot read markdown template; keeping the previous version"
+                );
+            }
+            return loaded.template.clone();
+        };
+        let stamp = Stamp::of(&metadata);
+
+        let mut loaded = self.lock();
+        if !loaded.missing && loaded.stamp.as_ref() == Some(&stamp) {
+            return loaded.template.clone();
+        }
+
+        match std::fs::read_to_string(path)
+            .map_err(anyhow::Error::from)
+            .and_then(|source| Template::parse(&source))
+        {
+            Ok(template) => {
+                loaded.template = Arc::new(template);
+                loaded.stamp = Some(stamp);
+                loaded.missing = false;
+                tracing::info!(path = %path.display(), "reloaded markdown template");
+            }
+            Err(error) => {
+                loaded.stamp = Some(stamp);
+                loaded.missing = false;
+                tracing::error!(
+                    path = %path.display(),
+                    %error,
+                    "failed to reload markdown template; keeping the previous version"
+                );
+            }
+        }
+        loaded.template.clone()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Loaded> {
+        self.loaded
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
 
 pub struct Template {
     prefix: String,
@@ -137,5 +238,30 @@ mod tests {
         assert!(DEFAULT_TEMPLATE.contains("overflow-x: auto"));
         assert!(DEFAULT_TEMPLATE.contains("monospace"));
         assert!(DEFAULT_TEMPLATE.contains("border"));
+    }
+
+    #[test]
+    fn reloads_a_changed_file_and_keeps_the_last_good_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("template.html");
+
+        std::fs::write(&path, "<title>{{title}}</title>one {{content}}").unwrap();
+        let store = TemplateStore::new(Some(path.clone())).unwrap();
+        assert!(store.current().render("T", "C").contains("one C"));
+
+        std::fs::write(&path, "<title>{{title}}</title>two-longer {{content}}").unwrap();
+        assert!(store.current().render("T", "C").contains("two-longer C"));
+
+        std::fs::write(&path, "<p>bad</p>").unwrap();
+        assert!(store.current().render("T", "C").contains("two-longer C"));
+
+        std::fs::write(&path, "<title>{{title}}</title>three {{content}}").unwrap();
+        assert!(store.current().render("T", "C").contains("three C"));
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(store.current().render("T", "C").contains("three C"));
+
+        std::fs::write(&path, "<title>{{title}}</title>four {{content}}").unwrap();
+        assert!(store.current().render("T", "C").contains("four C"));
     }
 }
