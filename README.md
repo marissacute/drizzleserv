@@ -61,7 +61,7 @@ server:
     cert: /etc/drizzleserv/fullchain.pem
     key: /etc/drizzleserv/privkey.pem
     email: admin@example.com          # optional ACME contact
-    staging: false                    # true = Let's Encrypt staging
+    staging: false                    # true = Let's Encrypt staging (not browser-trusted)
     cache: /var/lib/drizzleserv/acme  # optional; default shown
 content:
   root: /var/www/md
@@ -72,7 +72,7 @@ markdown:
   max_file_mb: 8
 ```
 
-TLS is off when `tls` is absent. When enabled, port 80 redirects to HTTPS for the configured `domains`. With `cert` and `key`, those PEM files are used. Without them, the server obtains and renews Let's Encrypt certificates with TLS-ALPN-01, keeping state in `/var/lib/drizzleserv` (the unit's `StateDirectory`). `staging: true` uses the Let's Encrypt staging service. Certificates, keys and the ACME cache must stay outside `content.root`, and the `drizzleserv` user must be able to read manual certificate and key files. After a manual certificate renewal, restart the service.
+TLS is off when `tls` is absent. When enabled, port 80 redirects to HTTPS for the configured `domains`. With `cert` and `key`, those PEM files are used. Without them, the server obtains and renews Let's Encrypt certificates with TLS-ALPN-01, keeping state in `/var/lib/drizzleserv` (the unit's `StateDirectory`). `staging: true` uses the Let's Encrypt staging service; staging certificates are not trusted by browsers, so use it only for test runs. Certificates, keys and the ACME cache must stay outside `content.root`, and the `drizzleserv` user must be able to read manual certificate and key files. After a manual certificate renewal, restart the service.
 
 Unknown keys stop startup. Validate before restarting:
 
@@ -92,7 +92,7 @@ sudo journalctl -u drizzleserv -n 50 --no-pager
 
 Content and template edits take effect on the next request. Config edits need a restart.
 
-The server closes connections that do not send request headers within 10 seconds, keeps at most 1024 connections open per listener, and gives in-flight responses 5 seconds to finish on shutdown. Each request logs its method, path, status and duration to the journal.
+The server closes connections that do not send request headers within 10 seconds, keeps at most 1024 connections open per listener, and gives in-flight responses 5 seconds to finish on shutdown. Each request logs its client IP, method, path, status and duration to the journal.
 
 ## Update
 

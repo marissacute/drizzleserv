@@ -10,7 +10,7 @@ server:
   #   cert: /etc/drizzleserv/fullchain.pem
   #   key: /etc/drizzleserv/privkey.pem
   #   email: admin@example.com    # optional ACME contact
-  #   staging: false              # true uses the Let's Encrypt staging service
+  #   staging: false              # true = Let's Encrypt staging (not browser-trusted)
   #   cache: /var/lib/drizzleserv/acme  # optional; default shown
 content:
   root: /var/www/md

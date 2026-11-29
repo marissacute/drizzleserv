@@ -1,11 +1,13 @@
 use std::convert::Infallible;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
 use axum::Router;
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -69,7 +71,7 @@ async fn run(
         tokio::select! {
             () = &mut shutdown => break,
             accepted = listener.accept() => {
-                let (stream, _) = accepted.context("failed to accept a connection")?;
+                let (stream, peer) = accepted.context("failed to accept a connection")?;
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
                     tracing::debug!("connection limit reached; closing new connection");
                     continue;
@@ -86,6 +88,7 @@ async fn run(
                         None => {
                             serve_connection(
                                 stream,
+                                peer,
                                 router,
                                 header_timeout,
                                 shutdown_rx,
@@ -98,6 +101,7 @@ async fn run(
                                 Ok(Ok(Some(stream))) => {
                                     serve_connection(
                                         stream,
+                                        peer,
                                         router,
                                         header_timeout,
                                         shutdown_rx,
@@ -148,6 +152,7 @@ async fn run(
 
 async fn serve_connection<I>(
     io: I,
+    peer: SocketAddr,
     router: Router,
     header_timeout: Duration,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -158,7 +163,8 @@ async fn serve_connection<I>(
     let service = service_fn(move |request: hyper::Request<Incoming>| {
         let router = router.clone();
         async move {
-            let request = request.map(Body::new);
+            let mut request = request.map(Body::new);
+            request.extensions_mut().insert(ConnectInfo(peer));
             let response = match router.oneshot(request).await {
                 Ok(response) => response,
                 Err(never) => match never {},
@@ -196,7 +202,6 @@ mod tests {
     use axum::routing::get;
     use rustls::pki_types::pem::PemObject as _;
     use std::fs;
-    use std::net::SocketAddr;
     use std::path::Path;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;

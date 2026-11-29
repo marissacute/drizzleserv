@@ -69,7 +69,7 @@ server:
 
 `markdown.template` can point to an HTML file with `{{title}}` and `{{content}}` once each, in that order. `null` uses the built-in page. The template file is re-read when it changes; an invalid edit keeps serving the previous version. Changing the path in the config needs a restart.
 
-HTTPS is opt-in. Add `server.domains` and a `server.tls` block. With `cert` and `key`, your own PEM files are used; without them, the server obtains and renews Let's Encrypt certificates. The ACME cache lives under the unit's `StateDirectory` (`/var/lib/drizzleserv/acme`). Keep certificates, keys and the cache outside `content.root`, and restart after a manual certificate renewal. The full TLS config and the staging option are in [README.md](README.md).
+HTTPS is opt-in. Add `server.domains` and a `server.tls` block. With `cert` and `key`, your own PEM files are used; without them, the server obtains and renews Let's Encrypt certificates. The ACME cache lives under the unit's `StateDirectory` (`/var/lib/drizzleserv/acme`). Keep certificates, keys and the cache outside `content.root`, and restart after a manual certificate renewal. The full TLS config and the staging option are in [README.md](README.md). Staging certificates are not trusted by browsers; use `staging: true` only for a test run.
 
 Edit the file if needed:
 
