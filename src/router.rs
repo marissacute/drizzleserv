@@ -1,3 +1,4 @@
+use std::net::Ipv6Addr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -115,12 +116,18 @@ async fn serve_markdown(path: PathBuf, max_bytes: u64, template: Arc<Template>) 
 }
 
 fn host_rejection(domains: &[String], headers: &HeaderMap) -> Option<Response> {
+    let hosts = headers.get_all(header::HOST);
+    let mut values = hosts.iter();
+    let host = values.next();
+    if values.next().is_some() {
+        return Some((StatusCode::BAD_REQUEST, "Bad Request").into_response());
+    }
+
     if domains.is_empty() {
         return None;
     }
 
-    let Some(host) = headers
-        .get(header::HOST)
+    let Some(host) = host
         .and_then(|value| value.to_str().ok())
         .and_then(normalize_host)
     else {
@@ -147,6 +154,9 @@ fn normalize_host(value: &str) -> Option<String> {
 
     let (host, port) = if let Some(rest) = value.strip_prefix('[') {
         let (host, after) = rest.split_once(']')?;
+        if host.parse::<Ipv6Addr>().is_err() {
+            return None;
+        }
         let port = match after {
             "" => None,
             _ => Some(after.strip_prefix(':')?),
@@ -383,7 +393,15 @@ mod tests {
         .await;
         assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
 
-        for host in ["", " ", "bad host", "[::1", "a:b:c", "user@example.com"] {
+        for host in [
+            "",
+            " ",
+            "bad host",
+            "[::1",
+            "[garbage]",
+            "a:b:c",
+            "user@example.com",
+        ] {
             let response = send(
                 &router,
                 HttpRequest::builder()
@@ -395,6 +413,41 @@ mod tests {
             .await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{host:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn rejects_multiple_host_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("page.html"), b"ok").unwrap();
+
+        let router = app(
+            dir.path().to_path_buf(),
+            index(),
+            vec!["example.com".to_string()],
+            false,
+            8,
+            None,
+        )
+        .unwrap();
+        let request = HttpRequest::builder()
+            .uri("/page.html")
+            .header(header::HOST, "example.com")
+            .header(header::HOST, "evil.test")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            send(&router, request).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        let open = app(dir.path().to_path_buf(), index(), vec![], false, 8, None).unwrap();
+        let request = HttpRequest::builder()
+            .uri("/page.html")
+            .header(header::HOST, "evil.test")
+            .header(header::HOST, "example.com")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(&open, request).await.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

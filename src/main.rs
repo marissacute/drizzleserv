@@ -13,6 +13,7 @@ use tracing_subscriber::EnvFilter;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
+        .with_ansi(false)
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
@@ -39,7 +40,10 @@ async fn main() -> anyhow::Result<()> {
     let listener = TcpListener::bind(addr)
         .await
         .with_context(|| format!("failed to bind {addr}"))?;
-    tracing::info!("listening on http://{addr}");
+    let local_addr = listener
+        .local_addr()
+        .context("failed to read the bound address")?;
+    tracing::info!("listening on http://{local_addr}");
 
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
