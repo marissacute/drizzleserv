@@ -337,6 +337,7 @@ mod tests {
             vec!["localhost".to_string()],
             false,
             8,
+            2,
             None,
         )
         .unwrap();

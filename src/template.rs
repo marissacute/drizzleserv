@@ -142,14 +142,27 @@ impl Template {
         })
     }
 
+    #[cfg(test)]
     pub fn render(&self, title: &str, content: &str) -> String {
-        let mut page = String::with_capacity(
-            self.prefix.len() + title.len() + self.middle.len() + content.len() + self.suffix.len(),
-        );
+        self.render_with(title, content.len(), |page| page.push_str(content))
+    }
+
+    pub fn render_with(
+        &self,
+        title: &str,
+        content_capacity: usize,
+        write_content: impl FnOnce(&mut String),
+    ) -> String {
+        let capacity = self.prefix.len()
+            + title.len()
+            + self.middle.len()
+            + content_capacity
+            + self.suffix.len();
+        let mut page = String::with_capacity(capacity);
         page.push_str(&self.prefix);
         page.push_str(&escape_html(title));
         page.push_str(&self.middle);
-        page.push_str(content);
+        write_content(&mut page);
         page.push_str(&self.suffix);
         page
     }

@@ -91,6 +91,7 @@ pub struct Markdown {
     #[serde(default)]
     pub template: Option<PathBuf>,
     pub max_file_mb: u64,
+    pub max_concurrent_renders: usize,
 }
 
 impl Default for Markdown {
@@ -98,6 +99,7 @@ impl Default for Markdown {
         Self {
             template: None,
             max_file_mb: 8,
+            max_concurrent_renders: 2,
         }
     }
 }
@@ -123,6 +125,11 @@ impl Config {
         if !metadata.is_dir() {
             anyhow::bail!("content.root {} is not a directory", root.display());
         }
+
+        anyhow::ensure!(
+            self.markdown.max_concurrent_renders > 0,
+            "markdown.max_concurrent_renders must be at least 1"
+        );
 
         if let Some(tls) = &self.server.tls {
             anyhow::ensure!(
@@ -172,6 +179,18 @@ content:
         assert!(!config.content.case_insensitive);
         assert!(config.markdown.template.is_none());
         assert_eq!(config.markdown.max_file_mb, 8);
+        assert_eq!(config.markdown.max_concurrent_renders, 2);
+    }
+
+    #[test]
+    fn parses_render_limit() {
+        let yaml = format!("{VALID}markdown:\n  max_concurrent_renders: 4\n");
+        let config = Config::parse(&yaml).unwrap();
+        config.check().unwrap();
+        assert_eq!(config.markdown.max_concurrent_renders, 4);
+
+        let yaml = format!("{VALID}markdown:\n  max_concurrent_renders: 0\n");
+        assert!(Config::parse(&yaml).unwrap().check().is_err());
     }
 
     #[test]

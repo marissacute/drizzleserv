@@ -49,6 +49,7 @@ async fn main() -> anyhow::Result<()> {
         config.server.domains,
         config.content.case_insensitive,
         config.markdown.max_file_mb,
+        config.markdown.max_concurrent_renders,
         config.markdown.template,
     )?;
     let addr = SocketAddr::new(config.server.bind, config.server.port);

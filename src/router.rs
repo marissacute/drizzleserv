@@ -11,6 +11,7 @@ use axum::{
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
 };
+use tokio::sync::Semaphore;
 use tower::ServiceExt as _;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::services::ServeFile;
@@ -34,6 +35,7 @@ struct AppState {
     domains: Vec<String>,
     case_insensitive: bool,
     max_markdown_bytes: u64,
+    render_permits: Arc<Semaphore>,
     template: Arc<TemplateStore>,
 }
 
@@ -48,6 +50,7 @@ pub fn app(
     domains: Vec<String>,
     case_insensitive: bool,
     max_file_mb: u64,
+    max_concurrent_renders: usize,
     template_path: Option<PathBuf>,
 ) -> anyhow::Result<Router> {
     let root = root
@@ -59,6 +62,7 @@ pub fn app(
         domains,
         case_insensitive,
         max_markdown_bytes: max_file_mb.saturating_mul(1024 * 1024),
+        render_permits: Arc::new(Semaphore::new(max_concurrent_renders)),
         template: Arc::new(TemplateStore::new(template_path)?),
     });
 
@@ -188,7 +192,13 @@ async fn serve(State(state): State<AppState>, request: Request) -> Response {
         state.case_insensitive,
     ) {
         Target::File(path) if markdown::is_markdown(&path) => {
-            serve_markdown(path, state.max_markdown_bytes, state.template.clone()).await
+            serve_markdown(
+                path,
+                state.max_markdown_bytes,
+                state.template.clone(),
+                state.render_permits.clone(),
+            )
+            .await
         }
         Target::File(path) => match ServeFile::new(path).oneshot(request).await {
             Ok(response) => response.into_response(),
@@ -206,8 +216,21 @@ async fn serve(State(state): State<AppState>, request: Request) -> Response {
     }
 }
 
-async fn serve_markdown(path: PathBuf, max_bytes: u64, templates: Arc<TemplateStore>) -> Response {
+async fn serve_markdown(
+    path: PathBuf,
+    max_bytes: u64,
+    templates: Arc<TemplateStore>,
+    permits: Arc<Semaphore>,
+) -> Response {
+    let permit = match permits.acquire_owned().await {
+        Ok(permit) => permit,
+        Err(_) => {
+            return (StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable").into_response();
+        }
+    };
     match tokio::task::spawn_blocking(move || {
+        // Keep the permit until this render (including the file read) ends.
+        let _permit = permit;
         let template = templates.current();
         markdown::render(&path, max_bytes, &template)
     })
@@ -381,7 +404,7 @@ mod tests {
         fs::write(dir.path().join("nested/a b.txt"), b"space").unwrap();
         fs::write(dir.path().join("nested/café.txt"), b"unicode").unwrap();
 
-        let router = app(dir.path().to_path_buf(), index(), vec![], false, 8, None).unwrap();
+        let router = app(dir.path().to_path_buf(), index(), vec![], false, 8, 2, None).unwrap();
         (dir, router)
     }
 
@@ -477,11 +500,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("POKEDEX.md"), b"# Dex").unwrap();
 
-        let sensitive = app(dir.path().to_path_buf(), index(), vec![], false, 8, None).unwrap();
+        let sensitive = app(dir.path().to_path_buf(), index(), vec![], false, 8, 2, None).unwrap();
         let (status, _, _) = get(&sensitive, "/pokedex.md").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
 
-        let insensitive = app(dir.path().to_path_buf(), index(), vec![], true, 8, None).unwrap();
+        let insensitive = app(dir.path().to_path_buf(), index(), vec![], true, 8, 2, None).unwrap();
         let (status, headers, body) = get(&insensitive, "/pokedex.md").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers[header::CONTENT_TYPE], "text/html; charset=utf-8");
@@ -497,7 +520,16 @@ mod tests {
             "www.example.com".to_string(),
             "[::1]".to_string(),
         ];
-        let router = app(dir.path().to_path_buf(), index(), domains, false, 8, None).unwrap();
+        let router = app(
+            dir.path().to_path_buf(),
+            index(),
+            domains,
+            false,
+            8,
+            2,
+            None,
+        )
+        .unwrap();
 
         for (host, expected) in [
             ("example.com", StatusCode::OK),
@@ -534,6 +566,7 @@ mod tests {
             vec!["example.com".to_string()],
             false,
             8,
+            2,
             None,
         )
         .unwrap();
@@ -581,6 +614,7 @@ mod tests {
             vec!["example.com".to_string()],
             false,
             8,
+            2,
             None,
         )
         .unwrap();
@@ -595,7 +629,7 @@ mod tests {
             StatusCode::BAD_REQUEST
         );
 
-        let open = app(dir.path().to_path_buf(), index(), vec![], false, 8, None).unwrap();
+        let open = app(dir.path().to_path_buf(), index(), vec![], false, 8, 2, None).unwrap();
         let request = HttpRequest::builder()
             .uri("/page.html")
             .header(header::HOST, "evil.test")
@@ -615,6 +649,7 @@ mod tests {
             vec!["example.com".to_string()],
             false,
             8,
+            2,
             None,
         )
         .unwrap();
@@ -722,7 +757,7 @@ mod tests {
     async fn empty_domain_list_accepts_any_host() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("page.html"), b"ok").unwrap();
-        let router = app(dir.path().to_path_buf(), index(), vec![], false, 8, None).unwrap();
+        let router = app(dir.path().to_path_buf(), index(), vec![], false, 8, 2, None).unwrap();
 
         for host in [None, Some("evil.test")] {
             let mut builder = HttpRequest::builder().uri("/page.html");
@@ -747,6 +782,7 @@ mod tests {
             vec![],
             false,
             8,
+            2,
             Some(template.clone()),
         )
         .unwrap();
@@ -778,6 +814,7 @@ mod tests {
                 vec![],
                 false,
                 8,
+                2,
                 Some(template)
             )
             .is_err()
@@ -810,7 +847,7 @@ mod tests {
     async fn rejects_oversized_markdown() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("big.md"), b"# big").unwrap();
-        let router = app(dir.path().to_path_buf(), index(), vec![], false, 0, None).unwrap();
+        let router = app(dir.path().to_path_buf(), index(), vec![], false, 0, 2, None).unwrap();
         let (status, _, _) = get(&router, "/big.md").await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     }
@@ -819,7 +856,7 @@ mod tests {
     async fn invalid_utf8_markdown_returns_500() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("bad.md"), [0xff, 0xfe]).unwrap();
-        let router = app(dir.path().to_path_buf(), index(), vec![], false, 8, None).unwrap();
+        let router = app(dir.path().to_path_buf(), index(), vec![], false, 8, 2, None).unwrap();
         let (status, _, _) = get(&router, "/bad.md").await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     }
@@ -978,7 +1015,7 @@ mod tests {
             dir.path().join("link.txt"),
         )
         .unwrap();
-        let router = app(dir.path().to_path_buf(), index(), vec![], false, 8, None).unwrap();
+        let router = app(dir.path().to_path_buf(), index(), vec![], false, 8, 2, None).unwrap();
 
         let (status, _, body) = get(&router, "/link.txt").await;
         assert_eq!(status, StatusCode::NOT_FOUND);

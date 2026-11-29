@@ -70,6 +70,7 @@ content:
 markdown:
   template: null           # path to a custom HTML template; null = built-in
   max_file_mb: 8
+  max_concurrent_renders: 2  # render at most this many Markdown pages at once
 ```
 
 TLS is off when `tls` is absent. When enabled, port 80 redirects to HTTPS for the configured `domains`. With `cert` and `key`, those PEM files are used. Without them, the server obtains and renews Let's Encrypt certificates with TLS-ALPN-01, keeping state in `/var/lib/drizzleserv` (the unit's `StateDirectory`). `staging: true` uses the Let's Encrypt staging service; staging certificates are not trusted by browsers, so use it only for test runs. Certificates, keys and the ACME cache must stay outside `content.root`, and the `drizzleserv` user must be able to read manual certificate and key files. After a manual certificate renewal, restart the service.
@@ -92,7 +93,7 @@ sudo journalctl -u drizzleserv -n 50 --no-pager
 
 Content and template edits take effect on the next request. Config edits need a restart.
 
-The server closes connections that do not send request headers within 10 seconds, keeps at most 1024 connections open per listener, and gives in-flight responses 5 seconds to finish on shutdown. Each request logs its client IP, method, path, status and duration to the journal.
+The server closes connections that do not send request headers within 10 seconds, keeps at most 1024 connections open per listener, and gives in-flight responses 5 seconds to finish on shutdown. Markdown rendering is limited to `markdown.max_concurrent_renders` (default 2) at once, so a few large pages cannot exhaust memory; static files are not affected. Each request logs its client IP, method, path, status and duration to the journal.
 
 ## Update
 
@@ -134,6 +135,12 @@ cargo test
 ```
 
 Test fixtures live in [tests/fixtures](tests/fixtures); a small example page is [examples/pokedex.md](examples/pokedex.md).
+
+Render benchmark (POKEDEX.md and a three-times repeated 1.4 MB copy):
+
+```bash
+cargo test --release -- --ignored --nocapture benchmark_pokedex_render
+```
 
 ## Firewall
 

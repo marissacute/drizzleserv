@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
@@ -35,17 +35,19 @@ pub fn render(path: &Path, max_bytes: u64, template: &Template) -> Result<String
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_FOOTNOTES;
 
-    let mut content = String::new();
-    pulldown_cmark::html::push_html(
-        &mut content,
-        with_heading_anchors(Parser::new_ext(&text, options)),
-    );
-
     let title = first_h1_title(&text, options).unwrap_or_else(|| {
         path.file_name()
             .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
     });
-    Ok(template.render(&title, &content))
+
+    // Reserve about 3.2x the source size for the rendered HTML.
+    let capacity = text.len().saturating_mul(32) / 10;
+    Ok(template.render_with(&title, capacity, |page| {
+        pulldown_cmark::html::push_html(
+            page,
+            with_heading_anchors(Parser::new_ext(&text, options)),
+        );
+    }))
 }
 
 fn with_heading_anchors<'a>(
@@ -54,6 +56,7 @@ fn with_heading_anchors<'a>(
     HeadingAnchors {
         events,
         used: HashSet::new(),
+        next_suffix: HashMap::new(),
         queue: VecDeque::new(),
     }
 }
@@ -61,6 +64,7 @@ fn with_heading_anchors<'a>(
 struct HeadingAnchors<'a, I> {
     events: I,
     used: HashSet<String>,
+    next_suffix: HashMap<String, usize>,
     queue: VecDeque<Event<'a>>,
 }
 
@@ -98,7 +102,7 @@ impl<'a, I: Iterator<Item = Event<'a>>> Iterator for HeadingAnchors<'a, I> {
             }
         }
 
-        let id = unique_heading_id(&text, &mut self.used);
+        let id = unique_heading_id(&text, &mut self.used, &mut self.next_suffix);
         self.queue.push_back(Event::Start(Tag::Heading {
             level,
             id: if id.is_empty() { None } else { Some(id.into()) },
@@ -124,7 +128,11 @@ fn heading_slug(text: &str) -> String {
     slug
 }
 
-fn unique_heading_id(text: &str, used: &mut HashSet<String>) -> String {
+fn unique_heading_id(
+    text: &str,
+    used: &mut HashSet<String>,
+    next_suffix: &mut HashMap<String, usize>,
+) -> String {
     let base = heading_slug(text);
     if base.is_empty() {
         return base;
@@ -133,13 +141,15 @@ fn unique_heading_id(text: &str, used: &mut HashSet<String>) -> String {
         return base;
     }
 
-    let mut suffix = 1;
+    // Remember where this base stopped so a page with many equal headings
+    // stays linear instead of rescanning every suffix.
+    let suffix = next_suffix.entry(base.clone()).or_insert(1);
     loop {
         let candidate = format!("{base}-{suffix}");
+        *suffix += 1;
         if used.insert(candidate.clone()) {
             return candidate;
         }
-        suffix += 1;
     }
 }
 
@@ -490,5 +500,51 @@ mod tests {
             Err(Error::TooLarge)
         ));
         assert!(render(&path, 3, &builtin_template()).is_ok());
+    }
+
+    /// Run with: cargo test --release -- --ignored --nocapture benchmark_pokedex_render
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_pokedex_render() {
+        use std::time::Instant;
+
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/POKEDEX.md");
+        let source = fs::read_to_string(&fixture).unwrap();
+        let repeated = source.repeat(3);
+
+        let dir = tempfile::tempdir().unwrap();
+        let one = dir.path().join("pokedex.md");
+        let three = dir.path().join("pokedex-3x.md");
+        fs::write(&one, &source).unwrap();
+        fs::write(&three, &repeated).unwrap();
+
+        let template = builtin_template();
+        let one_label = format!("POKEDEX.md ({} KiB)", source.len() / 1024);
+        let three_label = format!("POKEDEX x3 ({} KiB)", repeated.len() / 1024);
+
+        for (label, path) in [(one_label, one), (three_label, three)] {
+            render(&path, 8 * 1024 * 1024, &template).unwrap();
+
+            const RUNS: usize = 51;
+            let mut times = Vec::with_capacity(RUNS);
+            for _ in 0..RUNS {
+                let started = Instant::now();
+                let html = render(&path, 8 * 1024 * 1024, &template).unwrap();
+                times.push(started.elapsed());
+                std::hint::black_box(html);
+            }
+            times.sort_unstable();
+            println!(
+                "{label}: median {:?}, min {:?}, max {:?}",
+                times[RUNS / 2],
+                times[0],
+                times[RUNS - 1]
+            );
+        }
+
+        let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+        for line in status.lines().filter(|line| line.starts_with("VmHWM")) {
+            println!("peak memory: {}", line.trim());
+        }
     }
 }

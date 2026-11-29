@@ -309,7 +309,7 @@ Then use this prompt: *"Read AGENTS.md. Use docs/PLAN.md for reference. Implemen
 - Missing or repeated placeholders stop startup. Placeholder text inside Markdown is left alone.
 - POKEDEX.md is readable on a phone and a desktop, and its stat bars line up (manual check).
 
-### T12 · 1 MB pages
+### T12 · 1 MB pages — Done
 
 **Build**
 
